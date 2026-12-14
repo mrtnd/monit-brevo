@@ -1,5 +1,7 @@
 # monit-brevo
 
+[![mermaid](https://github.com/mrtnd/monit-brevo/actions/workflows/mermaid.yml/badge.svg)](https://github.com/mrtnd/monit-brevo/actions/workflows/mermaid.yml)
+
 Lightweight Monit checks for a single Debian server that deliver alerts by
 email through the Brevo Transactional Email API. No MTA (Postfix, Exim,
 msmtp, ...) is installed or used.
