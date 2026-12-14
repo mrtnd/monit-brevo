@@ -1,0 +1,132 @@
+# monit-brevo
+
+Lightweight Monit checks for a single Debian server that deliver alerts by
+email through the Brevo Transactional Email API. No MTA (Postfix, Exim,
+msmtp, ...) is installed or used.
+
+Validated against Debian 12 (bookworm) and written for Debian 12/13.
+
+## Files
+
+| Installed path | Purpose |
+| --- | --- |
+| `/etc/monit/brevo.env` | API key, verified sender, recipient (600 root:root) |
+| `/usr/local/bin/monit-brevo-alert.sh` | Builds the JSON with `jq -n`, posts it with `curl` |
+| `/usr/local/bin/check-oom.sh` | Detects OOM-killer events via `journalctl -k` |
+| `/usr/local/bin/check-zombies.sh` | Counts `Z` processes (Monit has no such metric) |
+| `/usr/local/sbin/monit-configure` | Generates the checks below; safe to re-run |
+| `/etc/monit/conf.d/core-system` | CPU, load, memory, swap, zombies |
+| `/etc/monit/conf.d/filesystems` | One block per local block-device filesystem |
+| `/etc/monit/conf.d/extra-checks` | OOM, pending reboot, outbound TCP |
+| `/etc/logrotate.d/monit-brevo` | Rotates `/var/log/monit-brevo.log` |
+
+`monit-configure` also sets `set daemon 60` in `/etc/monit/monitrc`, disables
+any active `set mailserver` / `set alert` line, and keeps a one-time backup
+at `/etc/monit/monitrc.pre-monit-brevo`.
+
+It adds a loopback-only HTTP listener (`set httpd port 2812`, `use address
+127.0.0.1`, `allow 127.0.0.1`) because `monit status`/`monit summary` talk to
+the daemon through it. It is not reachable from the network, but any local
+process can query and control Monit; on a single-user host that is the usual
+trade-off. Remove that block if you do not want the CLI.
+
+## Install
+
+```sh
+git clone <repo-url> monit-brevo
+cd monit-brevo
+cp brevo.env.example brevo.env
+$EDITOR brevo.env
+sudo ./install.sh --env-file ./brevo.env
+```
+
+`--dry-run` previews the changes; `--skip-test` omits the one test email.
+Without `--env-file`, the installer uses `./brevo.env`, then the already
+installed `/etc/monit/brevo.env` (useful for re-runs).
+
+`install.sh` installs `monit` with `--no-install-recommends` on purpose: the
+Debian package recommends an MTA, which this setup must not pull in.
+
+The sender address must be verified in Brevo. `install.sh` sends one `TEST`
+email and fails loudly if Brevo does not return 2xx.
+
+## Credentials
+
+`brevo.env` is gitignored; only `brevo.env.example` is tracked. The installer
+copies the real file to `/etc/monit/brevo.env` with mode 600 and ownership
+root:root. The alert script reads that file, keeps the API key out of the
+process argument list, and never logs it.
+
+`BREVO_SENDER_NAME` is optional and defaults to the host's short hostname.
+
+## Behaviour
+
+- Checks run every 60s; thresholds use Monit's `for N cycles` (3 cycles =
+  about 3 minutes). CRIT thresholds use 2 cycles so a sudden jump alerts
+  CRIT before the WARN rule matures; the later WARN is then dropped as a
+  lower severity by the 15-minute coalescing. A gradual rise sends WARN
+  first and CRIT when it escalates.
+- Filesystems are discovered from `findmnt`; only `/dev/*` block devices are
+  monitored, so overlay/tmpfs/squashfs/network mounts are ignored. Inode
+  checks are only generated for filesystems that have meaningful inodes.
+- CPU percentages are aggregate across all cores; load thresholds are
+  1.5x (WARN) and 2.5x (CRIT) `nproc`, recomputed on each `monit-configure`.
+- `monit-brevo-alert.sh` coalesces repeats: the same or lower severity for
+  the same Monit service is dropped within 15 minutes, while a severity
+  upgrade is sent immediately.
+- `OK` mail is only sent after a real alert for that check. This prevents
+  "recovered" mail at daemon startup and for threshold transitions that
+  never produced an alert. A quiet mailbox right after install is normal.
+- The API key is passed to `curl` through a header file on a file
+  descriptor, so it is not visible in `ps`.
+
+## Verify
+
+```sh
+sudo monit -t
+sudo systemctl status monit
+sudo monit summary
+sudo monit status
+sudo monit-brevo-alert.sh TEST
+tail -f /var/log/monit.log /var/log/monit-brevo.log
+```
+
+To exercise the whole chain, temporarily lower a threshold (for example
+space usage to 1% on a scratch filesystem), `sudo systemctl restart monit`,
+wait a few cycles, then restore and re-run `sudo monit-configure`.
+
+Check Monit's `memory usage` figure against `free -m` once; Monit's
+definition may differ from what you expect on a given kernel.
+
+## Changing mounts or CPU count
+
+```sh
+sudo monit-configure
+```
+
+This rewrites the generated files and restarts Monit. `--dry-run` prints the
+files and the `monitrc` diff without touching anything.
+
+## Deploying to another host
+
+Copy the tracked files (or clone the repo) to the host and run:
+
+```sh
+sudo ./install.sh --env-file /path/to/brevo.env
+```
+
+Reuse the same verified sender and recipient; the sender name defaults to
+that host's hostname, so alerts are distinguishable.
+
+## Notes
+
+- Deliberately no `check host ... ping`: ICMP is commonly filtered. The
+  outbound check opens TCP/443 to 1.1.1.1 instead.
+- Debian's `/run/reboot-required` is created by the unattended-upgrades
+  kernel hook; if that package is not used, the reboot check stays quiet.
+- Monit does not allow `else if succeeded` after a `changed` test, so the
+  recovery rule sits after the last threshold test of each filesystem block.
+- An alert path failure (no network, Brevo down) cannot be delivered. The
+  script logs the failure and `monit` logs the failed `exec`, but there is no
+  out-of-band fallback by design.
+

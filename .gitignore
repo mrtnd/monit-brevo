@@ -1,0 +1,11 @@
+# Real credentials must never be committed.
+brevo.env
+*.env
+
+# Internal working notes and checkpoints.
+.codex/
+
+# Runtime artifacts, in case anything is generated in-tree.
+*.log
+*.state
+*.id
