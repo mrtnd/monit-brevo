@@ -34,13 +34,14 @@ flowchart TD
     subgraph A["monit-brevo-alert.sh"]
         ENVF["read /etc/monit/brevo.env<br/>600 root:root"]
         DEDUP{"same or lower severity<br/>within 900 s?<br/>OK with no prior alert?"}
+        SUPPRESS["dropped, not sent"]
         JSON["build JSON with jq"]
         POST["curl POST<br/>api.brevo.com/v3/smtp/email"]
         LOG["append to<br/>/var/log/monit-brevo.log"]
     end
 
     SCRIPT --> ENVF --> DEDUP
-    DEDUP -->|"yes"| SUPPRESS["dropped, not sent"]
+    DEDUP -->|"yes"| SUPPRESS
     DEDUP -->|"no"| JSON --> POST
     POST -->|"2xx"| MAIL["email sent to ALERT_RECIPIENT_EMAIL"]
     POST -->|"2xx or error"| LOG
