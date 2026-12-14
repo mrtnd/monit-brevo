@@ -1,0 +1,76 @@
+name: mermaid
+
+# Renders every Mermaid block in the repo so a broken diagram fails the build
+# instead of silently showing a syntax-error graphic on GitHub.
+#
+# No local tooling is needed: the renderer runs in the runner, so mermaid-cli
+# and its Chrome/GTK dependencies never touch a workstation.
+
+on:
+  push:
+    paths:
+      - "**/*.md"
+      - ".github/workflows/mermaid.yml"
+  pull_request:
+    paths:
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Extract Mermaid blocks
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          target = pathlib.Path("/tmp/mmd")
+          target.mkdir(exist_ok=True)
+
+          pattern = re.compile(r"^```mermaid\n(.*?)^```", re.S | re.M)
+          count = 0
+          for md in sorted(pathlib.Path(".").rglob("*.md")):
+              for block in pattern.findall(md.read_text()):
+                  count += 1
+                  name = f"{count:02d}-{md.stem}.mmd"
+                  (target / name).write_text(block)
+                  print(f"extracted {name} from {md}")
+
+          print(f"{count} Mermaid block(s) found")
+          if count == 0:
+              print("no Mermaid blocks found", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Render each block
+        run: |
+          set -euo pipefail
+          printf '{"args":["--no-sandbox"]}\n' > /tmp/puppeteer.json
+
+          shopt -s nullglob
+          files=(/tmp/mmd/*.mmd)
+          for file in "${files[@]}"; do
+              echo "::group::$file"
+              npx --yes @mermaid-js/mermaid-cli@12 \
+                  -p /tmp/puppeteer.json \
+                  -i "$file" \
+                  -o "${file%.mmd}.svg"
+              if grep -qi "syntax error" "${file%.mmd}.svg"; then
+                  echo "::error file=$file::Mermaid reported a syntax error"
+                  exit 1
+              fi
+              echo "::endgroup::"
+          done
