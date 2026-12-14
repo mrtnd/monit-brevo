@@ -6,6 +6,52 @@ msmtp, ...) is installed or used.
 
 Validated against Debian 12 (bookworm) and written for Debian 12/13.
 
+## How it works
+
+```mermaid
+flowchart TD
+    subgraph D["Monit daemon, one cycle every 60 s"]
+        SYS["System<br/>CPU, load, memory, swap"]
+        FS["Filesystems<br/>space, inodes, fsflags"]
+        PRG["Program checks<br/>zombies, OOM killer"]
+        NET["Remote host<br/>TCP 443 to 1.1.1.1"]
+        RB["File check<br/>/run/reboot-required"]
+    end
+
+    SYS --> EVAL
+    FS --> EVAL
+    PRG --> EVAL
+    NET --> EVAL
+    RB --> EVAL
+
+    EVAL{"check failed?"}
+    EVAL -->|"yes: WARN or CRIT"| SCRIPT
+    EVAL -->|"recovered: OK"| SCRIPT
+    EVAL -->|"no"| QUIET["nothing sent"]
+
+    SCRIPT["exec monit-brevo-alert.sh<br/>WARN / CRIT / OK"]
+
+    subgraph A["monit-brevo-alert.sh"]
+        ENVF["read /etc/monit/brevo.env<br/>600 root:root"]
+        DEDUP{"same or lower severity<br/>within 900 s?<br/>OK with no prior alert?"}
+        JSON["build JSON with jq"]
+        POST["curl POST<br/>api.brevo.com/v3/smtp/email"]
+        LOG["append to<br/>/var/log/monit-brevo.log"]
+    end
+
+    SCRIPT --> ENVF --> DEDUP
+    DEDUP -->|"yes"| SUPPRESS["dropped, not sent"]
+    DEDUP -->|"no"| JSON --> POST
+    POST -->|"2xx"| MAIL["email sent to ALERT_RECIPIENT_EMAIL"]
+    POST -->|"2xx or error"| LOG
+```
+
+No `set mailserver` or `set alert` is used: Monit never speaks SMTP. Each
+threshold rule `exec`s the script, which posts one message to the Brevo HTTP
+API. The script coalesces per check (same or lower severity within 900 s is
+dropped, an upgrade is sent at once) and sends `OK` only after a real alert for
+that check, so a fresh install does not mail "everything is fine".
+
 ## Files
 
 | Installed path | Purpose |
