@@ -13,6 +13,7 @@ Validated against Debian 12 (bookworm) and written for Debian 12/13.
 ```mermaid
 flowchart TD
     subgraph D["Monit daemon, one cycle every 60 s"]
+        DROPIN["systemd drop-in<br/>ProtectHome=read-only"]
         SYS["System<br/>CPU, load, memory, swap"]
         FS["Filesystems<br/>space, inodes, fsflags"]
         PRG["Program checks<br/>zombies, OOM killer"]
@@ -20,6 +21,7 @@ flowchart TD
         RB["File check<br/>/run/reboot-required"]
     end
 
+    DROPIN --> FS
     SYS --> EVAL
     FS --> EVAL
     PRG --> EVAL
@@ -67,6 +69,7 @@ that check, so a fresh install does not mail "everything is fine".
 | `/etc/monit/conf.d/core-system` | CPU, load, memory, swap, zombies |
 | `/etc/monit/conf.d/filesystems` | One block per local block-device filesystem |
 | `/etc/monit/conf.d/extra-checks` | OOM, pending reboot, outbound TCP |
+| `/etc/systemd/system/monit.service.d/10-monit-brevo-home.conf` | `ProtectHome=read-only` drop-in (see Behaviour) |
 | `/etc/logrotate.d/monit-brevo` | Rotates `/var/log/monit-brevo.log` |
 
 `monit-configure` also sets `set daemon 60` in `/etc/monit/monitrc`, disables
@@ -118,6 +121,13 @@ process argument list, and never logs it.
 - Filesystems are discovered from `findmnt`; only `/dev/*` block devices are
   monitored, so overlay/tmpfs/squashfs/network mounts are ignored. Inode
   checks are only generated for filesystems that have meaningful inodes.
+- Debian's `monit.service` sets `ProtectHome=yes`, which empties
+  `/home` (and `/root`, `/run/user`) inside Monit's mount namespace.
+  A filesystem check under `/home` then reports the masking tmpfs
+  (~780 MB, green) instead of the real mount, so a full `/home` would
+  never alert. `monit-configure` therefore (re)installs a
+  `ProtectHome=read-only` systemd drop-in and reloads systemd on every
+  run; no `monitrc` change can see through the mask.
 - CPU percentages are aggregate across all cores; load thresholds are
   1.5x (WARN) and 2.5x (CRIT) `nproc`, recomputed on each `monit-configure`.
 - `monit-brevo-alert.sh` coalesces repeats: the same or lower severity for
@@ -139,6 +149,7 @@ process argument list, and never logs it.
 ```sh
 sudo monit -t
 sudo systemctl status monit
+systemctl show monit -p ProtectHome   # expect: read-only
 sudo monit summary
 sudo monit status
 sudo monit-brevo-alert.sh TEST
@@ -148,6 +159,10 @@ tail -f /var/log/monit.log /var/log/monit-brevo.log
 To exercise the whole chain, temporarily lower a threshold (for example
 space usage to 1% on a scratch filesystem), `sudo systemctl restart monit`,
 wait a few cycles, then restore and re-run `sudo monit-configure`.
+
+If `/home` is a separate mount, compare its Monit
+type/size (`monit status fs_home`) against `df /home`: they must agree,
+otherwise `ProtectHome` is still masking it (see Behaviour).
 
 Check Monit's `memory usage` figure against `free -m` once; Monit's
 definition may differ from what you expect on a given kernel.

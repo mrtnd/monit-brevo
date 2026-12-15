@@ -151,8 +151,9 @@ Planned actions (dry run) using credentials from $ENV_FILE:
   4. install /usr/local/sbin/monit-configure (700 root:root)
   5. generate /etc/monit/conf.d/{core-system,filesystems,extra-checks}
   6. set "set daemon 60" in /etc/monit/monitrc, disable set mailserver/set alert
-  7. monit -t && systemctl restart monit
-  8. send one Brevo TEST email (unless --skip-test)
+  7. install systemd drop-in (ProtectHome=read-only) so /home checks see the real mount, not the masking tmpfs
+  8. monit -t && systemctl daemon-reload && systemctl restart monit
+  9. send one Brevo TEST email (unless --skip-test)
 
 EOF
 }
@@ -170,6 +171,7 @@ print_summary() {
 
 Next steps:
   monit status                 # current state of every check
+  systemctl show monit -p ProtectHome   # expect: read-only (else /home checks are blind)
   tail -f /var/log/monit.log   # Monit's own log
   tail -f /var/log/monit-brevo.log
   sudo monit-brevo-alert.sh TEST

@@ -22,6 +22,16 @@ systemctl is-enabled monit 2>&1 || true
 systemctl is-active monit 2>&1 || true
 
 echo
+echo "== systemd sandbox =="
+protect_home="$(systemctl show monit -p ProtectHome --value 2>/dev/null || true)"
+echo "ProtectHome=${protect_home:-unknown}"
+case "$protect_home" in
+    yes|true|tmpfs)
+        echo "WARNING: /home is masked inside Monit's namespace, so filesystem checks under /home monitor a tmpfs instead of the real mount. Re-run monit-configure; it installs a ProtectHome=read-only drop-in."
+        ;;
+esac
+
+echo
 echo "== managed monitrc lines =="
 grep -nE '^[[:space:]]*(set daemon|set mailserver|set alert)' /etc/monit/monitrc || true
 
