@@ -119,11 +119,13 @@ process argument list, and never logs it.
   lower severity by the 15-minute coalescing. A gradual rise sends WARN
   first and CRIT when it escalates.
 - Filesystems are discovered from `findmnt` (parsed as JSON via `jq`, so
-  mountpoints containing spaces are handled correctly); only `/dev/*`
-  block devices are monitored, so overlay/tmpfs/squashfs/network mounts
-  are ignored. Inode checks are only generated for filesystems that have
-  meaningful inodes. If two mountpoints sanitise to the same service
-  name, later ones get a numeric suffix instead of colliding.
+  mountpoints containing spaces are handled correctly, with fields decoded
+  without escaping loss); only `/dev/*` block devices are monitored, so
+  overlay/tmpfs/squashfs/network mounts are ignored. Inode checks are only
+  generated for filesystems that have meaningful inodes. If two mountpoints
+  sanitise to the same service name, later ones get a numeric suffix instead
+  of colliding. Mountpoints that Monit's quoted paths cannot safely represent
+  (quotes, backslashes or control characters) are skipped with a warning.
 - Debian's `monit.service` sets `ProtectHome=yes`, which empties
   `/home` (and `/root`, `/run/user`) inside Monit's mount namespace.
   A filesystem check under `/home` then reports the masking tmpfs
@@ -133,9 +135,12 @@ process argument list, and never logs it.
   run; no `monitrc` change can see through the mask.
 - CPU percentages are aggregate across all cores; load thresholds are
   1.5x (WARN) and 2.5x (CRIT) `nproc`, recomputed on each `monit-configure`.
-- `monit-brevo-alert.sh` coalesces repeats: the same or lower severity for
-  the same Monit service is dropped within 15 minutes, while a severity
-  upgrade is sent immediately.
+- `monit-brevo-alert.sh` coalesces repeats per service and rule: the same or
+  lower severity for the same failing rule is dropped within 15 minutes,
+  while a severity upgrade is sent immediately. Distinct rules of one check
+  (for example CPU and memory of the system check) keep separate cooldown
+  state. The rule cooldown survives recovery, so a flapping condition is
+  damped instead of mailing on every flap.
 - `OK` mail is only sent after a real alert for that check. This prevents
   "recovered" mail at daemon startup and for threshold transitions that
   never produced an alert. A quiet mailbox right after install is normal.
@@ -179,7 +184,8 @@ sudo monit-configure
 ```
 
 This rewrites the generated files and restarts Monit. `--dry-run` prints the
-files and the `monitrc` diff without touching anything.
+files and the `monitrc` diff without touching anything. If `monit -t` fails,
+the previous configuration files are restored automatically.
 
 ## Deploying to another host
 

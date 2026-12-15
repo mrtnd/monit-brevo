@@ -15,11 +15,13 @@
 #   ALERT_RECIPIENT_EMAIL=you@example.com
 #   BREVO_SENDER_NAME=optional-display-name
 #
-# Repeated alerts for the same Monit service are coalesced: an alert is
-# suppressed when the same or a lower severity was sent within
-# MONIT_BREVO_COOLDOWN seconds (default 900). Recovery ("OK") mails are
-# only sent for a service that already produced a real alert during this
-# boot, which also prevents "OK" mail at daemon startup.
+# Repeated alerts for the same Monit service/rule are coalesced: an alert
+# is suppressed when the same or a lower severity was sent for that rule
+# within MONIT_BREVO_COOLDOWN seconds (default 900); a higher severity is
+# sent at once. Recovery ("OK") mails are only sent for a service that
+# already produced a real alert during this boot, which also prevents "OK"
+# mail at daemon startup. Rule states survive recovery, so a flapping check
+# is damped by the cooldown instead of mailing on every flap.
 #
 # Exit status: 0 = sent or intentionally suppressed, 1 = send failed,
 #              2 = usage/configuration error.
@@ -27,6 +29,7 @@
 set -uo pipefail
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
 
 readonly CONFIG_FILE="${MONIT_BREVO_ENV:-/etc/monit/brevo.env}"
 readonly LOG_FILE="${MONIT_BREVO_LOG:-/var/log/monit-brevo.log}"
@@ -69,16 +72,44 @@ severity_rank() {
     esac
 }
 
+sanitize_state_key() {
+    printf '%s' "${1:-manual}" | tr -c 'A-Za-z0-9_.-' '_'
+}
+
+# Monit's MONIT_DESCRIPTION names the failed test and includes changing
+# measurements. Strip numbers so alerts from the same rule share one
+# cooldown state, while distinct rules (e.g. CPU vs memory) do not
+# suppress each other.
+rule_key() {
+    local description
+    description="$(printf '%s' "${MONIT_DESCRIPTION:-}" \
+        | tr '[:upper:]' '[:lower:]' \
+        | tr -s '[:space:]' ' ' \
+        | sed -E 's/[0-9]+([.,][0-9]+)?/#/g')"
+    printf '%s' "$description" | cksum | awk '{print $1}'
+}
+
 state_path() {
-    local key
-    key="$(printf '%s' "${1:-manual}" | tr -c 'A-Za-z0-9_.-' '_')"
-    printf '%s/%s' "$STATE_DIR" "$key"
+    printf '%s/%s' "$STATE_DIR" "$(sanitize_state_key "$1")"
+}
+
+rule_state_path() {
+    printf '%s/%s.rule.%s' "$STATE_DIR" \
+        "$(sanitize_state_key "${MONIT_SERVICE:-manual}")" \
+        "$(rule_key)"
+}
+
+read_state_file() {
+    local file="$1"
+    [[ -r "$file" ]] && cat "$file"
 }
 
 previous_state() {
-    local file
-    file="$(state_path "$1")"
-    [[ -r "$file" ]] && cat "$file"
+    read_state_file "$(state_path "$1")"
+}
+
+previous_rule_state() {
+    read_state_file "$(rule_state_path)"
 }
 
 # Decide whether this event is worth an email.
@@ -88,18 +119,22 @@ should_send() {
     [[ "$severity" == TEST ]] && return 0
 
     mkdir -p "$STATE_DIR" 2>/dev/null || die "cannot create $STATE_DIR"
+    chmod 700 "$STATE_DIR" 2>/dev/null || true
     now="$(date +%s)"
-
-    if previous="$(previous_state "${MONIT_SERVICE:-manual}")"; then
-        read -r last_ts last_sev <<< "$previous" || true
-    fi
 
     # A recovery is only meaningful if this service alerted earlier. This
     # also suppresses the transition to "healthy" that Monit reports when
     # it starts, and recoveries of conditions that never crossed a limit.
     if [[ "$severity" == OK ]]; then
+        if previous="$(previous_state "${MONIT_SERVICE:-manual}")"; then
+            read -r last_ts last_sev <<< "$previous" || true
+        fi
         [[ -n "$last_sev" && "$last_sev" != "OK" ]] && return 0
         return 1
+    fi
+
+    if previous="$(previous_rule_state)"; then
+        read -r last_ts last_sev <<< "$previous" || true
     fi
 
     if [[ -n "$last_ts" && -n "$last_sev" ]] && (( now - last_ts < COOLDOWN )); then
@@ -112,9 +147,17 @@ should_send() {
 }
 
 record_state() {
-    local severity="$1"
+    local severity="$1" now service_file rule_file
     [[ "$severity" == TEST ]] && return 0
-    printf '%s %s\n' "$(date +%s)" "$severity" > "$(state_path "${MONIT_SERVICE:-manual}")"
+    now="$(date +%s)"
+    service_file="$(state_path "${MONIT_SERVICE:-manual}")"
+    printf '%s %s\n' "$now" "$severity" > "$service_file"
+    chmod 600 "$service_file" 2>/dev/null || true
+    if [[ "$severity" != OK ]]; then
+        rule_file="$(rule_state_path)"
+        printf '%s %s\n' "$now" "$severity" > "$rule_file"
+        chmod 600 "$rule_file" 2>/dev/null || true
+    fi
 }
 
 # ---------------------------------------------------------------- message

@@ -20,6 +20,7 @@ readonly OOM_SCRIPT=/usr/local/bin/check-oom.sh
 readonly ZOMBIE_SCRIPT=/usr/local/bin/check-zombies.sh
 
 DRY_RUN=0
+BACKUP_DIR=""
 
 usage() {
     cat <<EOF
@@ -35,12 +36,14 @@ die() {
 }
 
 parse_args() {
-    case "${1:-}" in
-        "") ;;
-        --dry-run) DRY_RUN=1 ;;
-        -h|--help) usage; exit 0 ;;
-        *) usage >&2; exit 2 ;;
-    esac
+    while (( $# )); do
+        case "$1" in
+            --dry-run) DRY_RUN=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        shift
+    done
 }
 
 require_root() {
@@ -199,18 +202,18 @@ EOF
 
 write_filesystems() {
     local target fstype source name suffix
+    local b_target b_fstype b_source mounts
     local -A seen=()
     local -A used_names=()
 
-    # Parse findmnt's JSON (via jq, a declared dependency) instead of
-    # whitespace-splitting its plain output: mountpoints containing
-    # spaces survive intact, and a target never silently shifts columns.
+    # Parse findmnt's JSON (via jq, a declared dependency) and transport
+    # each field base64-encoded: @tsv would escape backslashes/newlines
+    # and silently alter uncommon mountpoints.
     command -v jq >/dev/null 2>&1 \
         || die "jq not found; cannot parse findmnt output (install.sh installs it)"
 
-    local mounts
     mounts="$(findmnt -nlJ -o TARGET,FSTYPE,SOURCE \
-        | jq -r '.filesystems[] | [.target, .fstype, .source] | @tsv')" \
+        | jq -r '.filesystems[] | [.target // "", .fstype // "", .source // ""] | map(@base64) | join(":")')" \
         || die "findmnt/jq failed while listing mounts; refusing to generate an empty filesystems file"
 
     {
@@ -221,7 +224,18 @@ write_filesystems() {
 # after adding or removing mounts.
 EOF
 
-        while IFS=$'\t' read -r target fstype source; do
+        while IFS=':' read -r b_target b_fstype b_source; do
+            [[ -n "$b_target" ]] || continue
+            target="$(printf '%s' "$b_target" | base64 -d && printf x)" \
+                || die "cannot decode findmnt target field"
+            target="${target%x}"
+            fstype="$(printf '%s' "$b_fstype" | base64 -d && printf x)" \
+                || die "cannot decode findmnt fstype field"
+            fstype="${fstype%x}"
+            source="$(printf '%s' "$b_source" | base64 -d && printf x)" \
+                || die "cannot decode findmnt source field"
+            source="${source%x}"
+
             # Only real block devices; this skips tmpfs, proc, overlay,
             # squashfs, nfs, cgroup and similar pseudo filesystems.
             [[ "$source" == /dev/* ]] || continue
@@ -232,6 +246,14 @@ EOF
             # The EFI system partition is small and mostly static; kernel
             # packages manage it, so space alerts there are noise.
             [[ "$target" == /boot/efi ]] && continue
+
+            if unsafe_monit_text "$target" || unsafe_monit_text "$fstype" \
+                || unsafe_monit_text "$source"; then
+                printf 'monit-configure: warning: skipping mount %q (%s): contains characters that cannot be represented safely in monitrc\n' \
+                    "$target" "$fstype" >&2
+                continue
+            fi
+
             [[ -n "${seen[$source]:-}" ]] && continue
             seen[$source]=1
 
@@ -268,6 +290,64 @@ EOF
             printf '    if changed fsflags then exec "%s CRIT"\n' "$ALERT_SCRIPT"
         done <<< "$mounts"
     } | emit_file "${CONF_DIR}/filesystems" 644
+}
+
+# ------------------------------------------------------------------ helpers
+
+unsafe_monit_text() {
+    if [[ "$1" == *[![:print:]]* || "$1" == *'"'* || "$1" == *\\* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# -------------------------------------------------------- rollback on failure
+
+backup_managed_files() {
+    local dir="$1" slot path
+    local -A paths=(
+        [monitrc]="$MONITRC"
+        [core-system]="${CONF_DIR}/core-system"
+        [filesystems]="${CONF_DIR}/filesystems"
+        [extra-checks]="${CONF_DIR}/extra-checks"
+        [dropin]="$SYSTEMD_DROPIN"
+    )
+    for slot in monitrc core-system filesystems extra-checks dropin; do
+        path="${paths[$slot]}"
+        printf '%s\n' "$path" > "$dir/$slot.path"
+        if [[ -e "$path" ]]; then
+            cp -a -- "$path" "$dir/$slot" || die "cannot back up $path"
+            printf '1\n' > "$dir/$slot.existed"
+        else
+            printf '0\n' > "$dir/$slot.existed"
+        fi
+    done
+}
+
+restore_managed_files() {
+    local dir="$1" slot path existed
+    for slot in monitrc core-system filesystems extra-checks dropin; do
+        [[ -f "$dir/$slot.path" ]] || continue
+        path="$(cat "$dir/$slot.path")"
+        existed="$(cat "$dir/$slot.existed")"
+        if [[ "$existed" == 1 ]]; then
+            cp -a -- "$dir/$slot" "$path" || true
+        else
+            rm -f -- "$path"
+        fi
+    done
+}
+
+cleanup_on_exit() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    if (( rc != 0 )) && [[ -n "$BACKUP_DIR" ]]; then
+        printf 'monit-configure: rolling back configuration changes\n' >&2
+        restore_managed_files "$BACKUP_DIR"
+    fi
+    [[ -n "$BACKUP_DIR" ]] && rm -rf -- "$BACKUP_DIR"
+    exit "$rc"
 }
 
 # --------------------------------------------------------------- extra checks
@@ -349,6 +429,10 @@ main() {
         [[ -x "$OOM_SCRIPT" ]] || die "$OOM_SCRIPT is missing or not executable"
         [[ -x "$ZOMBIE_SCRIPT" ]] || die "$ZOMBIE_SCRIPT is missing or not executable"
         install -d -m 755 -o root -g root /var/lib/monit
+        BACKUP_DIR="$(mktemp -d)" || die "mktemp failed"
+        chmod 700 "$BACKUP_DIR" || true
+        backup_managed_files "$BACKUP_DIR"
+        trap cleanup_on_exit EXIT
     fi
 
     patch_monitrc

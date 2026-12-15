@@ -125,7 +125,8 @@ install_packages() {
 
 warn_about_mta() {
     local pkg
-    for pkg in postfix exim4-base sendmail-bin msmtp-mta nullmailer; do
+    for pkg in postfix exim4 exim4-base exim4-daemon-light exim4-daemon-heavy \
+        sendmail sendmail-bin msmtp msmtp-mta opensmtpd dma nullmailer esmtp-run; do
         if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q '^install ok installed'; then
             note "warning: $pkg is installed (not needed by this setup)"
         fi
@@ -133,12 +134,20 @@ warn_about_mta() {
 }
 
 install_files() {
-    run install -m 600 -o root -g root "$ENV_FILE" /etc/monit/brevo.env
+    if [[ "$ENV_FILE" -ef /etc/monit/brevo.env ]]; then
+        run chmod 600 /etc/monit/brevo.env
+        run chown root:root /etc/monit/brevo.env
+    else
+        run install -m 600 -o root -g root "$ENV_FILE" /etc/monit/brevo.env
+    fi
     run install -m 700 -o root -g root "$HERE/monit-brevo-alert.sh" /usr/local/bin/monit-brevo-alert.sh
     run install -m 700 -o root -g root "$HERE/check-oom.sh" /usr/local/bin/check-oom.sh
     run install -m 700 -o root -g root "$HERE/check-zombies.sh" /usr/local/bin/check-zombies.sh
     run install -m 700 -o root -g root "$HERE/monit-configure" /usr/local/sbin/monit-configure
     run install -m 644 -o root -g root "$HERE/logrotate-monit-brevo" /etc/logrotate.d/monit-brevo
+    if [[ -e /var/log/monit-brevo.log ]]; then
+        run chmod 600 /var/log/monit-brevo.log
+    fi
 }
 
 print_plan() {
