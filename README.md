@@ -126,6 +126,11 @@ process argument list, and never logs it.
 - `OK` mail is only sent after a real alert for that check. This prevents
   "recovered" mail at daemon startup and for threshold transitions that
   never produced an alert. A quiet mailbox right after install is normal.
+- Recovery uses `else if succeeded`, i.e. Monit's own success transition, for
+  system, filesystem, program, file and host checks. A lower-bound test such
+  as `if memory usage < 77%` is **not** a recovery rule in Monit: it is
+  another failure condition that is true almost permanently, which keeps the
+  service in "Resource limit matched" and logs an error every cycle.
 - The API key is passed to `curl` through a header file on a file
   descriptor, so it is not visible in `ps`.
 
