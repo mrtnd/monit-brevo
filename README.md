@@ -118,9 +118,12 @@ process argument list, and never logs it.
   CRIT before the WARN rule matures; the later WARN is then dropped as a
   lower severity by the 15-minute coalescing. A gradual rise sends WARN
   first and CRIT when it escalates.
-- Filesystems are discovered from `findmnt`; only `/dev/*` block devices are
-  monitored, so overlay/tmpfs/squashfs/network mounts are ignored. Inode
-  checks are only generated for filesystems that have meaningful inodes.
+- Filesystems are discovered from `findmnt` (parsed as JSON via `jq`, so
+  mountpoints containing spaces are handled correctly); only `/dev/*`
+  block devices are monitored, so overlay/tmpfs/squashfs/network mounts
+  are ignored. Inode checks are only generated for filesystems that have
+  meaningful inodes. If two mountpoints sanitise to the same service
+  name, later ones get a numeric suffix instead of colliding.
 - Debian's `monit.service` sets `ProtectHome=yes`, which empties
   `/home` (and `/root`, `/run/user`) inside Monit's mount namespace.
   A filesystem check under `/home` then reports the masking tmpfs
@@ -137,8 +140,10 @@ process argument list, and never logs it.
   "recovered" mail at daemon startup and for threshold transitions that
   never produced an alert. A quiet mailbox right after install is normal.
 - Recovery uses `else if succeeded`, i.e. Monit's own success transition, for
-  system, filesystem, program, file and host checks. A lower-bound test such
-  as `if memory usage < 77%` is **not** a recovery rule in Monit: it is
+  system, filesystem (space/inode), program, file and host checks; the
+  filesystem `changed fsflags` rule has no recovery mail (see Notes). A
+  lower-bound test such as `if memory usage < 77%` is **not** a recovery
+  rule in Monit: it is
   another failure condition that is true almost permanently, which keeps the
   service in "Resource limit matched" and logs an error every cycle.
 - The API key is passed to `curl` through a header file on a file
@@ -193,8 +198,12 @@ that host's hostname, so alerts are distinguishable.
   outbound check opens TCP/443 to 1.1.1.1 instead.
 - Debian's `/run/reboot-required` is created by the unattended-upgrades
   kernel hook; if that package is not used, the reboot check stays quiet.
-- Monit does not allow `else if succeeded` after a `changed` test, so the
-  recovery rule sits after the last threshold test of each filesystem block.
+- Monit rejects `else if succeeded` after a `changed` test with a syntax
+  error, so the `changed fsflags` rule intentionally has no recovery
+  counterpart: an fsflags change sends one CRIT mail and no OK mail when
+  it clears. The recovery rule for the space/inode thresholds sits after
+  the last threshold test of each filesystem block, before the fsflags
+  rule.
 - An alert path failure (no network, Brevo down) cannot be delivered. The
   script logs the failure and `monit` logs the failed `exec`, but there is no
   out-of-band fallback by design.

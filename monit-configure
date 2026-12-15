@@ -198,8 +198,20 @@ EOF
 # --------------------------------------------------------------- filesystems
 
 write_filesystems() {
-    local target fstype source name
+    local target fstype source name suffix
     local -A seen=()
+    local -A used_names=()
+
+    # Parse findmnt's JSON (via jq, a declared dependency) instead of
+    # whitespace-splitting its plain output: mountpoints containing
+    # spaces survive intact, and a target never silently shifts columns.
+    command -v jq >/dev/null 2>&1 \
+        || die "jq not found; cannot parse findmnt output (install.sh installs it)"
+
+    local mounts
+    mounts="$(findmnt -nlJ -o TARGET,FSTYPE,SOURCE \
+        | jq -r '.filesystems[] | [.target, .fstype, .source] | @tsv')" \
+        || die "findmnt/jq failed while listing mounts; refusing to generate an empty filesystems file"
 
     {
         cat <<EOF
@@ -209,7 +221,7 @@ write_filesystems() {
 # after adding or removing mounts.
 EOF
 
-        while read -r target fstype source; do
+        while IFS=$'\t' read -r target fstype source; do
             # Only real block devices; this skips tmpfs, proc, overlay,
             # squashfs, nfs, cgroup and similar pseudo filesystems.
             [[ "$source" == /dev/* ]] || continue
@@ -226,6 +238,17 @@ EOF
             name="$(printf '%s' "$target" \
                 | sed -e 's|^/||' -e 's|/|_|g' -e 's|[^A-Za-z0-9_]|_|g')"
             [[ -n "$name" ]] || name="root"
+            # Distinct mountpoints can sanitise to the same service name
+            # (e.g. /mnt/a-b and /mnt/a_b); disambiguate so Monit does
+            # not reject duplicate service names.
+            if [[ -n "${used_names[$name]:-}" ]]; then
+                suffix=2
+                while [[ -n "${used_names[${name}_${suffix}]:-}" ]]; do
+                    (( suffix++ ))
+                done
+                name="${name}_${suffix}"
+            fi
+            used_names[$name]=1
 
             printf '\n# %s (%s) on %s\n' "$source" "$fstype" "$target"
             printf 'check filesystem fs_%s with path "%s"\n' "$name" "$target"
@@ -239,8 +262,11 @@ EOF
             esac
 
             printf '    else if succeeded then exec "%s OK"\n' "$ALERT_SCRIPT"
+            # No recovery rule for fsflags: Monit rejects
+            # "else if succeeded" after a "changed" test, so only the
+            # CRIT mail is sent for an fsflags change.
             printf '    if changed fsflags then exec "%s CRIT"\n' "$ALERT_SCRIPT"
-        done < <(findmnt -rn -o TARGET,FSTYPE,SOURCE)
+        done <<< "$mounts"
     } | emit_file "${CONF_DIR}/filesystems" 644
 }
 
@@ -289,14 +315,17 @@ EOF
 
 validate_and_restart() {
     if (( DRY_RUN )); then
+        write_systemd_dropin
         printf '\n[dry-run] skipping monit -t and service restart\n'
         return 0
     fi
 
     monit -t || die "monit configuration is invalid; the service was not restarted"
 
-    # Pick up the ProtectHome drop-in written above before restarting, so
-    # the new Monit process starts with /home visible (read-only).
+    # Only now that the configuration validates, install the sandbox
+    # drop-in and reload systemd so the restarted Monit process starts
+    # with /home visible (read-only) instead of the masking tmpfs.
+    write_systemd_dropin
     systemctl daemon-reload || die "systemctl daemon-reload failed"
 
     # A reload does not bring up a newly added HTTP listener, so restart.
@@ -323,7 +352,6 @@ main() {
     fi
 
     patch_monitrc
-    write_systemd_dropin
     write_core_system
     write_filesystems
     write_extra_checks
