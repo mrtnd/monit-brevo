@@ -134,7 +134,7 @@ Credentials are owned and validated by the shared `brevo-alert` tool in
 This repo tracks no credential files. The shared command passes the API key to
 `curl` through a header file on a file descriptor, so it is not visible in
 `ps`, and never logs it. See the `brevo-alert` README for the template and
-migration notes.
+usage notes.
 
 ## Behaviour
 
