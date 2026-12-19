@@ -16,6 +16,7 @@ readonly MONITRC="${MONIT_MONITRC:-/etc/monit/monitrc}"
 readonly CONF_DIR="${MONIT_CONF_DIR:-/etc/monit/conf.d}"
 readonly SYSTEMD_DROPIN="${MONIT_SYSTEMD_DROPIN:-/etc/systemd/system/monit.service.d/10-monit-brevo-home.conf}"
 readonly ALERT_SCRIPT=/usr/local/bin/monit-brevo-alert.sh
+readonly BREVO_ALERT=/usr/local/bin/brevo-alert
 readonly OOM_SCRIPT=/usr/local/bin/check-oom.sh
 readonly ZOMBIE_SCRIPT=/usr/local/bin/check-zombies.sh
 
@@ -378,11 +379,6 @@ EOF
         fi
 
         cat <<EOF
-# Pending reboot flag, written by unattended-upgrades' kernel hook.
-check file reboot_required with path "/run/reboot-required"
-    if exist then exec "${ALERT_SCRIPT} WARN"
-    else if succeeded then exec "${ALERT_SCRIPT} OK"
-
 # Outbound path check (ICMP is often filtered, so test TCP/443 to Cloudflare).
 check host internet_check with address 1.1.1.1
     if failed port 443 type tcp with timeout 5 seconds for 3 cycles then exec "${ALERT_SCRIPT} WARN"
@@ -426,6 +422,7 @@ main() {
     if (( ! DRY_RUN )); then
         require_root
         [[ -x "$ALERT_SCRIPT" ]] || die "$ALERT_SCRIPT is missing or not executable"
+        [[ -x "$BREVO_ALERT" ]] || die "$BREVO_ALERT is missing or not executable (install brevo-alert first)"
         [[ -x "$OOM_SCRIPT" ]] || die "$OOM_SCRIPT is missing or not executable"
         [[ -x "$ZOMBIE_SCRIPT" ]] || die "$ZOMBIE_SCRIPT is missing or not executable"
         install -d -m 755 -o root -g root /var/lib/monit

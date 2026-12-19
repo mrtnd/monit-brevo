@@ -32,6 +32,35 @@ case "$protect_home" in
 esac
 
 echo
+echo "== shared brevo-alert =="
+brevo_alert="${BREVO_ALERT_BIN:-/usr/local/bin/brevo-alert}"
+if [[ -x $brevo_alert ]]; then
+    echo "executable: $brevo_alert"
+else
+    echo "MISSING executable: $brevo_alert (install the brevo-alert repo)"
+fi
+shared_env="${BREVO_ALERT_CONFIG:-/etc/brevo-alert/brevo.env}"
+if [[ -f $shared_env ]]; then
+    stat -c 'config: %n mode=%a owner=%U:%G' "$shared_env" 2>&1 || true
+    case "$(stat -c '%a %U %G' "$shared_env" 2>/dev/null || true)" in
+        "600 root root") ;;
+        *) echo "WARNING: $shared_env must be mode 600 owned by root:root" ;;
+    esac
+else
+    echo "MISSING config: $shared_env"
+fi
+if [[ -x $brevo_alert ]]; then
+    "$brevo_alert" --test --dry-run >/dev/null 2>&1 \
+        && echo "shared config validates (dry-run test OK)" \
+        || echo "WARNING: shared config validation failed; run: $brevo_alert --test --dry-run"
+fi
+if [[ -f /var/log/brevo-alert.log ]]; then
+    stat -c 'delivery log: %n mode=%a owner=%U:%G' /var/log/brevo-alert.log 2>&1 || true
+else
+    echo "delivery log: /var/log/brevo-alert.log not created yet"
+fi
+
+echo
 echo "== managed monitrc lines =="
 grep -nE '^[[:space:]]*(set daemon|set mailserver|set alert)' /etc/monit/monitrc || true
 
@@ -50,5 +79,17 @@ echo "== helper scripts =="
 /usr/local/bin/check-oom.sh || true
 
 echo
-echo "== recent alert log =="
+echo "== extra checks =="
+if grep -q 'reboot-required' /etc/monit/conf.d/extra-checks 2>/dev/null; then
+    echo "WARNING: Monit still checks /run/reboot-required; uu-brevo-notify owns reboot alerts. Re-run monit-configure."
+else
+    echo "Monit has no reboot-required check (owned by uu-brevo-notify)."
+fi
+
+echo
+echo "== recent monit alert log =="
 tail -n 10 /var/log/monit-brevo.log 2>/dev/null || echo "(no alerts logged yet)"
+
+echo
+echo "== recent shared delivery log =="
+tail -n 10 /var/log/brevo-alert.log 2>/dev/null || echo "(no deliveries logged yet)"

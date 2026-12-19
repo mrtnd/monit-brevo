@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# monit-brevo-alert.sh - send a Monit event by email through the Brevo
-# Transactional Email API. No local MTA is required.
+# monit-brevo-alert.sh - send a Monit event by email through the shared
+# brevo-alert delivery command. No local MTA is required.
 #
 # Usage: monit-brevo-alert.sh [WARN|CRIT|OK|TEST|ALERT]
 #
@@ -9,11 +9,9 @@
 # MONIT_EVENT, MONIT_HOST, MONIT_DATE and MONIT_DESCRIPTION; those values
 # are included in the message when present.
 #
-# Configuration (root:root, mode 600): /etc/monit/brevo.env
-#   BREVO_API_KEY=...
-#   BREVO_SENDER_EMAIL=verified-sender@example.com
-#   ALERT_RECIPIENT_EMAIL=you@example.com
-#   BREVO_SENDER_NAME=optional-display-name
+# Brevo credentials and transport live in the shared tool:
+#   /usr/local/bin/brevo-alert and /etc/brevo-alert/brevo.env
+# Set BREVO_ALERT_BIN to use another path to the shared command.
 #
 # Repeated alerts for the same Monit service/rule are coalesced: an alert
 # is suppressed when the same or a lower severity was sent for that rule
@@ -31,11 +29,10 @@ set -uo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
-readonly CONFIG_FILE="${MONIT_BREVO_ENV:-/etc/monit/brevo.env}"
+readonly ALERT_BIN="${BREVO_ALERT_BIN:-brevo-alert}"
 readonly LOG_FILE="${MONIT_BREVO_LOG:-/var/log/monit-brevo.log}"
 readonly STATE_DIR="${MONIT_BREVO_STATE_DIR:-/run/monit-brevo-alert}"
 readonly COOLDOWN="${MONIT_BREVO_COOLDOWN:-900}"
-readonly API_URL="https://api.brevo.com/v3/smtp/email"
 
 # ------------------------------------------------------------------ logging
 
@@ -195,94 +192,56 @@ Sent by monit-brevo-alert.sh
 EOF
 }
 
-build_test_body() {
-    cat <<EOF
-This is a delivery test for monit-brevo-alert.sh on $(host_label).
-
-If you received it, the Brevo API key, verified sender and recipient are
-working. No Monit check triggered this message.
-EOF
-}
-
 # ---------------------------------------------------------------- delivery
 
 send_email() {
-    local subject="$1" body="$2" severity="$3" payload tmp err http_code rc message_id detail
+    local subject="$1" body="$2" severity="$3" rc
 
-    payload="$(jq -nc \
-        --arg sender_name "$SENDER_NAME" \
-        --arg sender_email "$BREVO_SENDER_EMAIL" \
-        --arg recipient "$ALERT_RECIPIENT_EMAIL" \
-        --arg subject "$subject" \
-        --arg body "$body" \
-        '{sender:{name:$sender_name,email:$sender_email},
-          to:[{email:$recipient}],
-          subject:$subject,
-          textContent:$body}')" \
-        || { log "ERROR: jq could not build the Brevo payload"; return 1; }
-
-    tmp="$(mktemp)" || { log "ERROR: mktemp failed"; return 1; }
-    err="$(mktemp)" || { log "ERROR: mktemp failed"; rm -f "$tmp"; return 1; }
-
-    # The API key is fed to curl through a header file on a file
-    # descriptor, so it never appears in the process argument list.
-    http_code="$(printf '%s' "$payload" | curl \
-        -sS --max-time 20 --connect-timeout 5 \
-        --retry 2 --retry-delay 2 \
-        --fail-with-body \
-        -o "$tmp" -w '%{http_code}' \
-        -X POST "$API_URL" \
-        -H @<(printf 'accept: application/json\napi-key: %s\ncontent-type: application/json\n' "$BREVO_API_KEY") \
-        --data-binary @- 2>"$err")"
+    printf '%s\n' "$body" | "$ALERT_BIN" --subject "$subject"
     rc=$?
-
-    if (( rc != 0 )) || [[ ! "$http_code" =~ ^20[0-2]$ ]]; then
-        detail="$(tr '\n' ' ' < "$err" | tr -s ' ' | cut -c1-200)"
-        log "ERROR: Brevo send failed (curl=$rc http=$http_code): $(tr -d '\n' < "$tmp" | cut -c1-300) ${detail}"
-        rm -f "$tmp" "$err"
-        return 1
+    if (( rc != 0 )); then
+        log "ERROR: $ALERT_BIN failed for ${MONIT_SERVICE:-manual} (rc=$rc)"
+        return "$rc"
     fi
 
-    message_id="$(jq -r '.messageId // empty' "$tmp" 2>/dev/null || true)"
-    log "sent $severity for ${MONIT_SERVICE:-manual} (http=$http_code messageId=${message_id:-unknown})"
-    rm -f "$tmp" "$err"
+    log "sent $severity for ${MONIT_SERVICE:-manual} via $ALERT_BIN"
     return 0
 }
 
 # -------------------------------------------------------------------- main
 
-load_config() {
-    [[ -r "$CONFIG_FILE" ]] || die "cannot read $CONFIG_FILE"
-    # shellcheck source=/dev/null
-    . "$CONFIG_FILE"
-
-    [[ -n "${BREVO_API_KEY:-}" ]] || die "BREVO_API_KEY is empty in $CONFIG_FILE"
-    [[ -n "${BREVO_SENDER_EMAIL:-}" ]] || die "BREVO_SENDER_EMAIL is empty in $CONFIG_FILE"
-    [[ -n "${ALERT_RECIPIENT_EMAIL:-}" ]] || die "ALERT_RECIPIENT_EMAIL is empty in $CONFIG_FILE"
-
-    SENDER_NAME="${BREVO_SENDER_NAME:-$(hostname -s 2>/dev/null || printf 'monit')}"
-}
-
 main() {
-    local severity subject body
+    local severity subject body rc
 
     severity="$(normalize_severity "${1:-ALERT}")" || exit 2
-    load_config
+
+    if ! command -v "$ALERT_BIN" >/dev/null 2>&1; then
+        log "ERROR: shared delivery command '$ALERT_BIN' not found"
+        return 2
+    fi
+
+    if [[ "$severity" == TEST ]]; then
+        "$ALERT_BIN" --test
+        rc=$?
+        if (( rc != 0 )); then
+            log "ERROR: brevo-alert test failed (rc=$rc)"
+        else
+            log "test message sent via $ALERT_BIN"
+        fi
+        return "$rc"
+    fi
 
     if ! should_send "$severity"; then
         log "suppressed $severity for ${MONIT_SERVICE:-manual} (cooldown ${COOLDOWN}s)"
         return 0
     fi
 
-    if [[ "$severity" == TEST ]]; then
-        subject="[TEST] $(host_label): monit-brevo-alert delivery test"
-        body="$(build_test_body)"
-    else
-        subject="$(build_subject "$severity")"
-        body="$(build_body "$severity")"
-    fi
+    subject="$(build_subject "$severity")"
+    body="$(build_body "$severity")"
 
-    send_email "$subject" "$body" "$severity" || return 1
+    send_email "$subject" "$body" "$severity"
+    rc=$?
+    (( rc == 0 )) || return "$rc"
     record_state "$severity"
     return 0
 }

@@ -3,8 +3,8 @@
 [![mermaid](https://github.com/mrtnd/monit-brevo/actions/workflows/mermaid.yml/badge.svg)](https://github.com/mrtnd/monit-brevo/actions/workflows/mermaid.yml)
 
 Lightweight Monit checks for a single Debian server that deliver alerts by
-email through the Brevo Transactional Email API. No MTA (Postfix, Exim,
-msmtp, ...) is installed or used.
+email through the Brevo Transactional Email API, using the shared `brevo-alert`
+delivery command. No MTA (Postfix, Exim, msmtp, ...) is installed or used.
 
 Validated against Debian 12 (bookworm) and written for Debian 12/13.
 
@@ -18,7 +18,6 @@ flowchart TD
         FS["Filesystems<br/>space, inodes, fsflags"]
         PRG["Program checks<br/>zombies, OOM killer"]
         NET["Remote host<br/>TCP 443 to 1.1.1.1"]
-        RB["File check<br/>/run/reboot-required"]
     end
 
     DROPIN --> FS
@@ -26,7 +25,6 @@ flowchart TD
     FS --> EVAL
     PRG --> EVAL
     NET --> EVAL
-    RB --> EVAL
 
     EVAL{"check failed?"}
     EVAL -->|"yes: WARN or CRIT"| SCRIPT
@@ -35,40 +33,50 @@ flowchart TD
 
     SCRIPT["exec monit-brevo-alert.sh<br/>WARN / CRIT / OK"]
 
-    subgraph A["monit-brevo-alert.sh"]
-        ENVF["read /etc/monit/brevo.env<br/>600 root:root"]
+    subgraph A["monit-brevo-alert.sh (Monit policy)"]
         DEDUP{"same or lower severity<br/>within 900 s?<br/>OK with no prior alert?"}
         SUPPRESS["dropped, not sent"]
-        JSON["build JSON with jq"]
-        POST["curl POST<br/>api.brevo.com/v3/smtp/email"]
         LOG["append to<br/>/var/log/monit-brevo.log"]
     end
 
-    SCRIPT --> ENVF --> DEDUP
+    subgraph SHARED["brevo-alert (shared delivery)"]
+        CONFIG["read /etc/brevo-alert/brevo.env<br/>600 root:root"]
+        JSON["build JSON with jq"]
+        POST["curl POST<br/>api.brevo.com/v3/smtp/email"]
+        SLOG["append to<br/>/var/log/brevo-alert.log"]
+    end
+
+    SCRIPT --> DEDUP
     DEDUP -->|"yes"| SUPPRESS
-    DEDUP -->|"no"| JSON --> POST
+    DEDUP -->|"no"| CONFIG
+    CONFIG --> JSON --> POST
     POST -->|"2xx"| MAIL["email sent to ALERT_RECIPIENT_EMAIL"]
-    POST -->|"2xx or error"| LOG
+    POST -->|"2xx or error"| SLOG
+    DEDUP -->|"result"| LOG
 ```
 
 No `set mailserver` or `set alert` is used: Monit never speaks SMTP. Each
-threshold rule `exec`s the script, which posts one message to the Brevo HTTP
-API. The script coalesces per check (same or lower severity within 900 s is
-dropped, an upgrade is sent at once) and sends `OK` only after a real alert for
-that check, so a fresh install does not mail "everything is fine".
+threshold rule `exec`s the wrapper, which keeps Monit-specific coalescing state
+and hands the message to `/usr/local/bin/brevo-alert` (the same delivery
+command used by `authwatch` and `uu-brevo-notify`). The wrapper drops the same
+or lower severity for a check within 900 s, sends an upgrade at once, and sends
+`OK` only after a real alert for that check, so a fresh install does not mail
+"everything is fine".
 
 ## Files
 
 | Installed path | Purpose |
 | --- | --- |
-| `/etc/monit/brevo.env` | API key, verified sender, recipient (600 root:root) |
-| `/usr/local/bin/monit-brevo-alert.sh` | Builds the JSON with `jq -n`, posts it with `curl` |
+| `/usr/local/bin/brevo-alert` | Shared Brevo delivery CLI (installed from the `brevo-alert` repo) |
+| `/etc/brevo-alert/brevo.env` | Shared API key, verified sender, recipient (600 root:root) |
+| `/var/log/brevo-alert.log` | Shared delivery log, rotated by `/etc/logrotate.d/brevo-alert` |
+| `/usr/local/bin/monit-brevo-alert.sh` | Monit severity/cooldown/recovery wrapper; calls `brevo-alert` |
 | `/usr/local/bin/check-oom.sh` | Detects OOM-killer events via `journalctl -k` |
 | `/usr/local/bin/check-zombies.sh` | Counts `Z` processes (Monit has no such metric) |
 | `/usr/local/sbin/monit-configure` | Generates the checks below; safe to re-run |
 | `/etc/monit/conf.d/core-system` | CPU, load, memory, swap, zombies |
 | `/etc/monit/conf.d/filesystems` | One block per local block-device filesystem |
-| `/etc/monit/conf.d/extra-checks` | OOM, pending reboot, outbound TCP |
+| `/etc/monit/conf.d/extra-checks` | OOM, outbound TCP |
 | `/etc/systemd/system/monit.service.d/10-monit-brevo-home.conf` | `ProtectHome=read-only` drop-in (see Behaviour) |
 | `/etc/logrotate.d/monit-brevo` | Rotates `/var/log/monit-brevo.log` |
 
@@ -84,32 +92,49 @@ trade-off. Remove that block if you do not want the CLI.
 
 ## Install
 
+Install and configure the shared `brevo-alert` command first:
+
 ```sh
-git clone <repo-url> monit-brevo
-cd monit-brevo
+git clone https://github.com/mrtnd/brevo-alert.git
+cd brevo-alert
 cp brevo.env.example brevo.env
 $EDITOR brevo.env
-sudo ./install.sh --env-file ./brevo.env
+sudo ./install.sh
 ```
 
-`--dry-run` previews the changes; `--skip-test` omits the one test email.
-Without `--env-file`, the installer uses `./brevo.env`, then the already
-installed `/etc/monit/brevo.env` (useful for re-runs).
+Then install Monit and its checks from this repo:
+
+```sh
+git clone https://github.com/mrtnd/monit-brevo.git
+cd monit-brevo
+sudo ./install.sh --dry-run
+sudo ./install.sh
+```
+
+`install.sh` requires the shared `brevo-alert` executable and fails with a
+clear message if it is missing. Both installers support `--dry-run`;
+`--skip-test` omits the one test email. Credentials belong only to the
+`brevo-alert` repo (gitignored `brevo.env`), never to this one.
 
 `install.sh` installs `monit` with `--no-install-recommends` on purpose: the
 Debian package recommends an MTA, which this setup must not pull in.
 
-The sender address must be verified in Brevo. `install.sh` sends one `TEST`
-email and fails loudly if Brevo does not return 2xx.
+The sender address must be verified in Brevo. `brevo-alert` sends one `TEST`
+message during its install and fails loudly if Brevo does not return a `messageId`.
+The Monit installer likewise sends a test via `monit-brevo-alert.sh TEST`
+(which delegates to the shared test) unless `--skip-test` is given.
 
 ## Credentials
 
-`brevo.env` is gitignored; only `brevo.env.example` is tracked. The installer
-copies the real file to `/etc/monit/brevo.env` with mode 600 and ownership
-root:root. The alert script reads that file, keeps the API key out of the
-process argument list, and never logs it.
-
+Credentials are owned and validated by the shared `brevo-alert` tool in
+`/etc/brevo-alert/brevo.env` (mode 600, root:root; parent directory 700).
+`BREVO_API_KEY`, `BREVO_SENDER_EMAIL` and `ALERT_RECIPIENT_EMAIL` are required;
 `BREVO_SENDER_NAME` is optional and defaults to the host's short hostname.
+
+This repo tracks no credential files. The shared command passes the API key to
+`curl` through a header file on a file descriptor, so it is not visible in
+`ps`, and never logs it. See the `brevo-alert` README for the template and
+migration notes.
 
 ## Behaviour
 
@@ -140,31 +165,40 @@ process argument list, and never logs it.
   while a severity upgrade is sent immediately. Distinct rules of one check
   (for example CPU and memory of the system check) keep separate cooldown
   state. The rule cooldown survives recovery, so a flapping condition is
-  damped instead of mailing on every flap.
+  damped instead of mailing on every flap. When a message is due, the wrapper
+  composes the Monit subject/body and invokes `brevo-alert --subject ...`;
+  Brevo transport, retries and the shared delivery log stay in `brevo-alert`.
 - `OK` mail is only sent after a real alert for that check. This prevents
   "recovered" mail at daemon startup and for threshold transitions that
   never produced an alert. A quiet mailbox right after install is normal.
 - Recovery uses `else if succeeded`, i.e. Monit's own success transition, for
-  system, filesystem (space/inode), program, file and host checks; the
-  filesystem `changed fsflags` rule has no recovery mail (see Notes). A
-  lower-bound test such as `if memory usage < 77%` is **not** a recovery
-  rule in Monit: it is
+  system, filesystem (space/inode), program and host checks; the filesystem
+  `changed fsflags` rule has no recovery mail (see Notes). A lower-bound test
+  such as `if memory usage < 77%` is **not** a recovery rule in Monit: it is
   another failure condition that is true almost permanently, which keeps the
   service in "Resource limit matched" and logs an error every cycle.
-- The API key is passed to `curl` through a header file on a file
-  descriptor, so it is not visible in `ps`.
+- Pending reboot reminders are owned by `uu-brevo-notify` (`uu-reboot-notify.timer`);
+  `monit-configure` deliberately emits no `check file ... /run/reboot-required`
+  rule, so reboot reminders are not duplicated.
+- The API key is passed to `curl` by the shared `brevo-alert` command through a
+  header file on a file descriptor, so it is not visible in `ps`.
 
 ## Verify
 
 ```sh
+sudo ./verify.sh
 sudo monit -t
 sudo systemctl status monit
 systemctl show monit -p ProtectHome   # expect: read-only
 sudo monit summary
 sudo monit status
 sudo monit-brevo-alert.sh TEST
-tail -f /var/log/monit.log /var/log/monit-brevo.log
+sudo brevo-alert --test --dry-run
+tail -f /var/log/monit.log /var/log/monit-brevo.log /var/log/brevo-alert.log
 ```
+
+`verify.sh` is read-only, sends no mail, and also checks the shared
+`brevo-alert` prerequisite, config permissions, and delivery log.
 
 To exercise the whole chain, temporarily lower a threshold (for example
 space usage to 1% on a scratch filesystem), `sudo systemctl restart monit`,
@@ -189,21 +223,19 @@ the previous configuration files are restored automatically.
 
 ## Deploying to another host
 
-Copy the tracked files (or clone the repo) to the host and run:
-
-```sh
-sudo ./install.sh --env-file /path/to/brevo.env
-```
-
-Reuse the same verified sender and recipient; the sender name defaults to
-that host's hostname, so alerts are distinguishable.
+Install and configure the shared `brevo-alert` command first (copy the repo
+and `brevo.env`, then run `sudo ./install.sh`). Clone this repo and run
+`sudo ./install.sh`; it reuses the shared `/etc/brevo-alert/brevo.env`,
+including the verified sender and recipient, so alerts are distinguishable by
+the host label in Monit subjects/bodies and the default sender name (the
+host's short hostname).
 
 ## Notes
 
 - Deliberately no `check host ... ping`: ICMP is commonly filtered. The
   outbound check opens TCP/443 to 1.1.1.1 instead.
-- Debian's `/run/reboot-required` is created by the unattended-upgrades
-  kernel hook; if that package is not used, the reboot check stays quiet.
+- `/run/reboot-required` is handled by `uu-brevo-notify`, not Monit; avoid
+  adding a second reboot reminder here.
 - Monit rejects `else if succeeded` after a `changed` test with a syntax
   error, so the `changed fsflags` rule intentionally has no recovery
   counterpart: an fsflags change sends one CRIT mail and no OK mail when
@@ -211,6 +243,6 @@ that host's hostname, so alerts are distinguishable.
   the last threshold test of each filesystem block, before the fsflags
   rule.
 - An alert path failure (no network, Brevo down) cannot be delivered. The
-  script logs the failure and `monit` logs the failed `exec`, but there is no
-  out-of-band fallback by design.
-
+  wrapper logs the failure in `/var/log/monit-brevo.log`, `brevo-alert` logs
+  details in `/var/log/brevo-alert.log`, and `monit` logs the failed `exec`;
+  there is no out-of-band fallback by design.
